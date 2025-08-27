@@ -53,7 +53,7 @@
 
     if ($All) {
         # If -All, Display warning and prompt for confirmation
-        $confirm = Read-Host -Prompt "WARNING: Fetching data for all organizations may take a while. Do you want to proceed? (y/n)"
+        $global:confirm = Read-Host -Prompt "WARNING: Fetching data for all organizations may take a while. Do you want to proceed? (y/n)"
         if ($confirm -ne "y") {
             $global:OrgErrorStatus = "Operation cancelled."
             return
@@ -86,4 +86,5 @@
             $Organizations = $Organizations[[int]$choice - 1]
         }
         return $Organizations
+
 }
