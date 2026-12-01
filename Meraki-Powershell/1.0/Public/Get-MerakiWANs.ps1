@@ -1,4 +1,4 @@
-﻿function Get-MerakiWANs {
+function Get-MerakiWANs {
     <#
     .SYNOPSIS
         Retrieves WAN information from Meraki networks.
@@ -8,7 +8,7 @@
         You can choose to retrieve data for a specific organization or all organizations at once.
         The results can be displayed in the console or saved as CSV files.
 
-    .PARAMETER ShowOutput
+    .PARAMETER ShowOutPut
         If specified, displays the information in the console using Out-GridView.
 
     .PARAMETER NoSave
@@ -18,31 +18,27 @@
         If specified, fetches WAN data from all organizations. Otherwise, prompts for selection.
 
     .PARAMETER Company
-        If specified, fetches WAN from all organizations that match the pattern of the name provided.
+        If specified, fetches WAN data from all organizations that match the pattern of the name provided.
 
     .EXAMPLE
-        Get-MerakivWAns
+        Get-MerakiWANs
 
         Fetches WAN data for a single organization (prompts for selection) and saves it to csv.
 
     .EXAMPLE
-        Get-MerakivWANs -All
+        Get-MerakiWANs -All
 
         Fetches WAN data for all organizations and saves it to csv.
 
     .EXAMPLE
-        Get-MerakivWANs -ShowOutput
+        Get-MerakiWANs -Company "Contoso" -ShowOutput
 
-        Fetches WAN data for a single organization (prompts for selection) and displays it in the console.
-
-    .EXAMPLE
-        Get-MerakiWANs -Company "Contoso"
-
-        Fetches WAN data for any company with Contoso in the organization's name
+        Fetches WAN data for any company with Contoso in the organization's name and displays it.
 
     .NOTES
         This function requires that you have ran Initialize-MerakiAPI and provided an API Key
         Ensure your API key has the necessary permissions to access organization and network data.
+
     #>
 
     param (
@@ -62,84 +58,85 @@
     } elseif ($Company) {
         # If -Company "Company Name" Get companies that match
         $Organizations = Get-MerakiOrganizations -Company $Company
-        if ($Organizations -eq $null) {
+        if ($null -eq $Organizations) {
             # Exit if no companies found
             Write-Host "No Companies found matching: $Company"
             Write-Host "Exiting"
             return
         }
         $SaveLocation = ($SaveFolderPath + "\" + $Company)
-        } else {
-            $Organizations = Get-MerakiOrganizations
-            $SaveLocation = ($SaveFolderPath + "\" + $Organizations.Name)
+    } else {
+        $Organizations = Get-MerakiOrganizations
+        $SaveLocation = ($SaveFolderPath + "\" + $Organizations.Name)
         }
 
     if ($global:OrgErrorStatus -ne "Good") {
         Write-Host $global:OrgErrorStatus
         return
-        }
+    }
 
     foreach ($Organization in $Organizations) {
 
         Write-Host ("Collecting $InfoType from: " + $Organization.Name)
         $NetworksURI = ($OrganizationURI + $Organization.id + "/networks")
+        $NetworkNames = @{}
         try {
-            $Networks = Invoke-RestMethod -Method Get -Uri $NetworksURI -Headers $Header -ErrorAction SilentlyContinue
+            $Networks = Invoke-RestMethod -Method Get -Uri $NetworksURI -Headers $Header
+            foreach ($Network in $Networks) { $NetworkNames[$Network.id] = $Network.name }
         } catch {
-            $Networks = $null
+            Write-Warning ("Network lookup failed for {0}: {1}" -f $Organization.Name, $_.Exception.Message)
         }
 
-        foreach ($Network in $Networks) {
+        $Devices = @()
+        try {
+            $OrgDevices = Invoke-RestMethod -Method Get -Uri ($OrganizationURI + $Organization.id + "/devices?perPage=1000") -Headers $Header
+            $Devices = $OrgDevices | Where-Object { $_.productType -eq "appliance" }
+        } catch {
+            Write-Warning ("Device lookup failed for {0}: {1}" -f $Organization.Name, $_.Exception.Message)
+        }
 
-            $DevicesURI = ($NetworksURI + "/" + $Network.id + "/devices")
+        foreach ($MX in $Devices) {
+
+            $WANURI = "https://api.meraki.com/api/v1/devices/" + $MX.serial + "/appliance/uplinks/settings"
+            $Settings = $null
             try {
+                $Settings = Invoke-RestMethod -Method Get -Uri $WANURI -Headers $Header
+            } catch {
+                Write-Warning ("Uplink settings failed for {0} ({1}): {2}" -f $MX.serial, $MX.model, $_.Exception.Message)
+                continue
+            }
 
-                $Devices = Invoke-RestMethod -Method Get -Uri $DevicesURI -Headers $Header -ErrorAction SilentlyContinue
+            if (-not $Settings.interfaces) { continue }
 
-            } catch {$Devices = $null} 
+            foreach ($interfaceName in ($Settings.interfaces.PSObject.Properties.Name | Sort-Object)) {
 
-            $MXs = $Devices | Where-Object {$_.model -like "*MX*"}
-            
-            foreach ($MX in $MXs) {
+                $Configured = $Settings.interfaces.$interfaceName
 
-                $WANURI = "https://api.meraki.com/api/v1/devices/" + $MX.serial + "/appliance/uplinks/settings"
-                try {
-
-                    $WANs = Invoke-RestMethod -Method Get -Uri $WANURI -Headers $Header
-                    foreach ($interfaceName in $WANs.interfaces.PSObject.Properties.Name){
-
-                        $WanInterface = $WANs.interfaces.$interfaceName
-                        $AssignmentType = $wanInterface.svis.ipv4.assignmentMode
-                        $Address = $wanInterface.svis.ipv4.address
-                        $Gateway = $wanInterface.svis.ipv4.gateway
-                        $NameServers = $wanInterface.svis.ipv4.nameservers.addresses -join ", "
-
-                        $NewWAN = [PSCustomObject]@{
-                            Organization    = $Organization.Name
-                            NetworkName     = $Network.name
-                            Serial          = $MX.serial
-                            Interface       = $interfaceName
-                            AssignmentType  = $AssignmentType
-                            Address         = $Address
-                            Gateway         = $Gateway
-                            NameServers     = $NameServers
-                            }
-
-                        $AllWans += $NewWAN
-
-                        }
-                            
-                    } catch {}
+                $NewWAN = [PSCustomObject]@{
+                    Organization   = $Organization.Name
+                    NetworkName    = $NetworkNames[$MX.networkId]
+                    DeviceName     = $MX.name
+                    Model          = $MX.model
+                    Serial         = $MX.serial
+                    Interface      = $interfaceName
+                    Enabled        = $Configured.enabled
+                    AssignmentType = $Configured.svis.ipv4.assignmentMode
+                    Address        = $Configured.svis.ipv4.address
+                    Gateway        = $Configured.svis.ipv4.gateway
+                    NameServers    = $Configured.svis.ipv4.nameservers.addresses -join ", "
                 }
+
+                $AllWANs += $NewWAN
             }
         }
+    }
 
     if (($ShowOutPut) -or ($NoSave)) {
         $AllWANs | Out-GridView
     }
 
     if ((!$NoSave)) {
-        Write-Host ("Saving $InfoType informtion to: " + ($SaveLocation + "-" + ($InfoType -replace " ","-") + ".csv"))
+        Write-Host ("Saving $InfoType information to: " + ($SaveLocation + "-" + ($InfoType -replace " ","-") + ".csv"))
         $AllWANs | Export-Csv -Path ($SaveLocation + "-" + ($InfoType -replace " ","-") + ".csv") -NoTypeInformation
     }
 }
